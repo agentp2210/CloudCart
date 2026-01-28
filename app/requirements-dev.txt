@@ -1,0 +1,9 @@
+# Development and testing dependencies (Used in CI/CD pipeline)
+pytest==7.4.3
+pytest-cov==4.1.0
+coverage==7.3.2
+
+# Linting and code quality
+flake8==6.1.0
+flake8-docstrings==1.7.0
+flake8-bugbear==23.9.16

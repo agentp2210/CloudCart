@@ -1,0 +1,50 @@
+# Staging environment overlay
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: cloudcart
+
+resources:
+  - ../../base
+
+# Environment-specific labels
+commonLabels:
+  environment: staging
+
+# Patches for staging environment
+patches:
+  # Staging uses 2 replicas (same as base)
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: cloudcart-blue-hpa
+    patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 2
+      - op: replace
+        path: /spec/maxReplicas
+        value: 5
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: cloudcart-green-hpa
+    patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 2
+      - op: replace
+        path: /spec/maxReplicas
+        value: 5
+
+# Image configuration (override in CI/CD)
+images:
+  - name: ${ACR_LOGIN_SERVER}/cloudcart/app
+    newName: cloudcart-staging.azurecr.io/cloudcart/app
+    newTag: latest
+
+# ConfigMap customization
+configMapGenerator:
+  - name: cloudcart-env
+    behavior: create
+    literals:
+      - ENVIRONMENT=staging
+      - LOG_LEVEL=INFO

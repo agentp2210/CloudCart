@@ -1,0 +1,102 @@
+# Blue slot deployment for blue-green strategy
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloudcart-blue
+  labels:
+    app: cloudcart
+    slot: blue
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: cloudcart
+      slot: blue
+  template:
+    metadata:
+      labels:
+        app: cloudcart
+        slot: blue
+        version: "${IMAGE_TAG}"
+    spec:
+      # Security context - run as non-root
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      
+      containers:
+        - name: cloudcart
+          image: ${ACR_LOGIN_SERVER}/cloudcart/app:${IMAGE_TAG}
+          imagePullPolicy: Always
+          
+          ports:
+            - containerPort: 5000
+              protocol: TCP
+          
+          env:
+            - name: PORT
+              value: "5000"
+            - name: ENVIRONMENT
+              value: "${ENVIRONMENT}"
+            - name: SLOT
+              value: "blue"
+          
+          # Resource limits and requests
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          
+          # Liveness probe - restarts container if unhealthy
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          
+          # Readiness probe - removes from LB if not ready
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 5000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          
+          # Security context for container
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          
+          # Temp volume for writable directory
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      
+      # Pod anti-affinity for HA - spread across nodes
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: cloudcart
+                    slot: blue
+                topologyKey: kubernetes.io/hostname

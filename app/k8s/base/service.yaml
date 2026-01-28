@@ -1,0 +1,41 @@
+# Production service - routes to active slot (blue or green)
+# Traffic is switched by patching the 'slot' selector
+apiVersion: v1
+kind: Service
+metadata:
+  name: cloudcart-service
+  labels:
+    app: cloudcart
+  annotations:
+    description: "Main production service - switches between blue/green slots"
+spec:
+  type: ClusterIP
+  selector:
+    app: cloudcart
+    slot: blue  # <-- Change to "green" to switch traffic
+  ports:
+    - name: http
+      port: 80
+      targetPort: 5000
+      protocol: TCP
+---
+# Preview service - always points to the INACTIVE slot for testing
+# Before traffic switch, test new deployment via this service
+apiVersion: v1
+kind: Service
+metadata:
+  name: cloudcart-preview
+  labels:
+    app: cloudcart
+  annotations:
+    description: "Preview service for testing inactive slot before traffic switch"
+spec:
+  type: ClusterIP
+  selector:
+    app: cloudcart
+    slot: green  # <-- Opposite of main service (inactive slot)
+  ports:
+    - name: http
+      port: 80
+      targetPort: 5000
+      protocol: TCP

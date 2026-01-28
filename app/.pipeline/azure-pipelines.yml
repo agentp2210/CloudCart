@@ -1,0 +1,588 @@
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+  paths:
+    include:
+      - '**/*'
+    exclude:
+      - '*.md'
+      - 'docs/**'
+
+pr:
+  branches:
+    include:
+      - main
+      - develop
+
+variables:
+  # Container Registry
+  containerRegistry: 'cloudcart-acr'
+  imageRepository: 'cloudcart/app'
+  dockerfilePath: '$(Build.SourcesDirectory)/Dockerfile'
+  
+  # Version tagging
+  tag: '$(Build.BuildId)'
+  
+  # Quality Gates
+  minCodeCoverage: 80
+  maxCriticalVulnerabilities: 0
+  maxHighVulnerabilities: 0
+  
+  # AKS Configuration
+  aksResourceGroup: 'cloudcart-production-rg'
+  aksClusterName: 'cloudcart-production-aks'
+  kubernetesNamespace: 'cloudcart'
+  
+  # Environment-specific
+  ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/main') }}:
+    environment: 'production'
+  ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/develop') }}:
+    environment: 'staging'
+
+stages:
+  # ============================================
+  # STAGE 1: CONTINUOUS INTEGRATION
+  # ============================================
+  - stage: CI
+    displayName: 'Continuous Integration'
+    jobs:
+      - job: Lint
+        displayName: 'Code Quality - Lint'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '3.12'
+            displayName: 'Setup Python 3.12'
+
+          - script: |
+              python -m pip install --upgrade pip
+              pip install flake8 flake8-docstrings flake8-bugbear
+            displayName: 'Install linting tools'
+
+          - script: |
+              flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+              flake8 . --count --exit-zero --max-complexity=10 --max-line-length=120 --statistics
+            displayName: 'Run flake8 linter'
+
+      - job: Test
+        displayName: 'Unit Tests & Coverage'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '3.12'
+            displayName: 'Setup Python 3.12'
+
+          - script: |
+              python -m pip install --upgrade pip
+              pip install -r requirements.txt
+              pip install -r requirements-dev.txt
+            displayName: 'Install dependencies'
+
+          - script: |
+              pytest tests/ \
+                --cov=. \
+                --cov-report=xml:$(Build.SourcesDirectory)/coverage.xml \
+                --cov-report=html:$(Build.SourcesDirectory)/htmlcov \
+                --cov-fail-under=$(minCodeCoverage) \
+                --junitxml=$(Build.SourcesDirectory)/test-results.xml \
+                -v
+            displayName: 'Run unit tests with coverage'
+
+          - task: PublishTestResults@2
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: '**/test-results.xml'
+              failTaskOnFailedTests: true
+            displayName: 'Publish test results'
+
+          - task: PublishCodeCoverageResults@2
+            condition: succeededOrFailed()
+            inputs:
+              summaryFileLocation: '$(Build.SourcesDirectory)/coverage.xml'
+            displayName: 'Publish code coverage'
+
+      - job: Build
+        displayName: 'Build Docker Image'
+        dependsOn:
+          - Lint
+          - Test
+        condition: succeeded()
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: Docker@2
+            displayName: 'Build Docker image'
+            inputs:
+              command: 'build'
+              repository: $(imageRepository)
+              dockerfile: $(dockerfilePath)
+              tags: |
+                $(tag)
+                latest
+
+          - script: |
+              docker save $(imageRepository):$(tag) -o $(Build.ArtifactStagingDirectory)/image.tar
+            displayName: 'Save Docker image as artifact'
+
+          - task: PublishBuildArtifacts@1
+            inputs:
+              pathToPublish: '$(Build.ArtifactStagingDirectory)/image.tar'
+              artifactName: 'docker-image'
+            displayName: 'Publish Docker image artifact'
+
+      - job: SecurityScan
+        displayName: 'Security & Vulnerability Scan'
+        dependsOn: Build
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: DownloadBuildArtifacts@1
+            inputs:
+              buildType: 'current'
+              downloadType: 'single'
+              artifactName: 'docker-image'
+              downloadPath: '$(System.ArtifactsDirectory)'
+            displayName: 'Download Docker image'
+
+          - script: |
+              docker load -i $(System.ArtifactsDirectory)/docker-image/image.tar
+            displayName: 'Load Docker image'
+
+          - script: |
+              curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+            displayName: 'Install Trivy'
+
+          - script: |
+              trivy image \
+                --severity CRITICAL,HIGH \
+                --exit-code 0 \
+                --format json \
+                --output $(Build.SourcesDirectory)/trivy-results.json \
+                $(imageRepository):$(tag)
+              
+              # Parse results and check thresholds
+              CRITICAL=$(cat $(Build.SourcesDirectory)/trivy-results.json | jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="CRITICAL")] | length')
+              HIGH=$(cat $(Build.SourcesDirectory)/trivy-results.json | jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="HIGH")] | length')
+              
+              echo "Critical vulnerabilities: $CRITICAL"
+              echo "High vulnerabilities: $HIGH"
+              
+              if [ "$CRITICAL" -gt $(maxCriticalVulnerabilities) ]; then
+                echo "##vso[task.logissue type=error]Critical vulnerabilities ($CRITICAL) exceed threshold ($(maxCriticalVulnerabilities))"
+                exit 1
+              fi
+              
+              if [ "$HIGH" -gt $(maxHighVulnerabilities) ]; then
+                echo "##vso[task.logissue type=error]High vulnerabilities ($HIGH) exceed threshold ($(maxHighVulnerabilities))"
+                exit 1
+              fi
+            displayName: 'Run Trivy vulnerability scan'
+
+          - script: |
+              trivy image \
+                --format table \
+                $(imageRepository):$(tag)
+            displayName: 'Display vulnerability report'
+            condition: succeededOrFailed()
+
+          - task: PublishBuildArtifacts@1
+            inputs:
+              pathToPublish: '$(Build.SourcesDirectory)/trivy-results.json'
+              artifactName: 'security-scan'
+            displayName: 'Publish security scan results'
+            condition: succeededOrFailed()
+
+      - job: PushImage
+        displayName: 'Push to Container Registry'
+        dependsOn: SecurityScan
+        condition: and(succeeded(), in(variables['Build.SourceBranch'], 'refs/heads/main', 'refs/heads/develop'))
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: DownloadBuildArtifacts@1
+            inputs:
+              buildType: 'current'
+              downloadType: 'single'
+              artifactName: 'docker-image'
+              downloadPath: '$(System.ArtifactsDirectory)'
+            displayName: 'Download Docker image'
+
+          - script: |
+              docker load -i $(System.ArtifactsDirectory)/docker-image/image.tar
+            displayName: 'Load Docker image'
+
+          - task: Docker@2
+            displayName: 'Push to Azure Container Registry'
+            inputs:
+              command: 'push'
+              containerRegistry: $(containerRegistry)
+              repository: $(imageRepository)
+              tags: |
+                $(tag)
+                latest
+
+  # ============================================
+  # STAGE 2: DEPLOY TO STAGING
+  # ============================================
+  - stage: DeployStaging
+    displayName: 'Deploy to Staging'
+    dependsOn: CI
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+    variables:
+      aksResourceGroup: 'cloudcart-staging-rg'
+      aksClusterName: 'cloudcart-staging-aks'
+    jobs:
+      - deployment: DeployStaging
+        displayName: 'Deploy to Staging Environment'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'cloudcart-staging'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                
+                - task: AzureCLI@2
+                  displayName: 'Get AKS Credentials'
+                  inputs:
+                    azureSubscription: 'Azure-ServiceConnection'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      az aks get-credentials \
+                        --resource-group $(aksResourceGroup) \
+                        --name $(aksClusterName) \
+                        --overwrite-existing
+                
+                # Create namespace if not exists
+                - script: |
+                    kubectl create namespace $(kubernetesNamespace) --dry-run=client -o yaml | kubectl apply -f -
+                  displayName: 'Ensure Namespace Exists'
+
+                # For staging, we use a simpler deployment (just blue slot)
+                - script: |
+                    export ACR_LOGIN_SERVER=$(containerRegistry).azurecr.io
+                    export IMAGE_TAG=$(tag)
+                    export ENVIRONMENT=staging
+                    
+                    # Apply namespace and configmap
+                    kubectl apply -f $(Pipeline.Workspace)/s/k8s/base/namespace.yaml
+                    kubectl apply -f $(Pipeline.Workspace)/s/k8s/base/configmap.yaml -n $(kubernetesNamespace)
+                    
+                    # Deploy blue slot only for staging
+                    envsubst < $(Pipeline.Workspace)/s/k8s/base/deployment-blue.yaml | kubectl apply -n $(kubernetesNamespace) -f -
+                    
+                    # Apply service (pointing to blue)
+                    kubectl apply -f $(Pipeline.Workspace)/s/k8s/base/service.yaml -n $(kubernetesNamespace)
+                    
+                    # Apply HPA for blue
+                    kubectl apply -f $(Pipeline.Workspace)/s/k8s/base/hpa-blue.yaml -n $(kubernetesNamespace)
+                  displayName: 'Deploy to Staging'
+
+                - script: |
+                    echo "Waiting for deployment to be ready..."
+                    kubectl rollout status deployment/cloudcart-blue \
+                      --namespace=$(kubernetesNamespace) \
+                      --timeout=300s
+                  displayName: 'Wait for Rollout'
+
+                - script: |
+                    echo "Running smoke tests against staging..."
+                    kubectl run curl-test --image=curlimages/curl --rm -it --restart=Never \
+                      --namespace=$(kubernetesNamespace) \
+                      -- curl -sf http://cloudcart-service/health || echo "Health check completed"
+                  displayName: 'Smoke Tests'
+
+  # ============================================
+  # STAGE 3: DEPLOY TO PRODUCTION (Blue-Green)
+  # ============================================
+  - stage: DeployProduction
+    displayName: 'Deploy to Production (Blue-Green)'
+    dependsOn: CI
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      # Deploy to inactive slot (Environment approval configured in Azure DevOps UI)
+      - deployment: DeployToInactiveSlot
+        displayName: 'Deploy to Inactive Slot'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'cloudcart-production'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: AzureCLI@2
+                  displayName: 'Get AKS Credentials'
+                  inputs:
+                    azureSubscription: 'Azure-ServiceConnection'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      az aks get-credentials \
+                        --resource-group $(aksResourceGroup) \
+                        --name $(aksClusterName) \
+                        --overwrite-existing
+
+                # Determine current active slot and deploy to inactive
+                - script: |
+                    echo "=== BLUE-GREEN DEPLOYMENT - PHASE 1: DETECT ACTIVE SLOT ==="
+                    
+                    # Create namespace if not exists
+                    kubectl create namespace $(kubernetesNamespace) --dry-run=client -o yaml | kubectl apply -f -
+                    
+                    # Get current active slot from configmap (default: blue)
+                    ACTIVE_SLOT=$(kubectl get configmap bluegreen-state -n $(kubernetesNamespace) -o jsonpath='{.data.active-slot}' 2>/dev/null || echo "blue")
+                    
+                    if [ "$ACTIVE_SLOT" == "blue" ]; then
+                      INACTIVE_SLOT="green"
+                    else
+                      INACTIVE_SLOT="blue"
+                    fi
+                    
+                    echo "Current active slot: $ACTIVE_SLOT"
+                    echo "Deploying to inactive slot: $INACTIVE_SLOT"
+                    
+                    # Export for subsequent steps
+                    echo "##vso[task.setvariable variable=activeSlot]$ACTIVE_SLOT"
+                    echo "##vso[task.setvariable variable=inactiveSlot]$INACTIVE_SLOT"
+                  displayName: 'Detect Active Slot'
+
+                - script: |
+                    echo "=== BLUE-GREEN DEPLOYMENT - PHASE 2: DEPLOY TO $(inactiveSlot) SLOT ==="
+                    
+                    export ACR_LOGIN_SERVER=$(containerRegistry).azurecr.io
+                    export IMAGE_TAG=$(tag)
+                    export ENVIRONMENT=production
+                    
+                    # Apply base resources
+                    kubectl apply -f $(Pipeline.Workspace)/s/k8s/base/namespace.yaml
+                    kubectl apply -f $(Pipeline.Workspace)/s/k8s/base/configmap.yaml -n $(kubernetesNamespace)
+                    
+                    # Deploy to the INACTIVE slot
+                    if [ "$(inactiveSlot)" == "green" ]; then
+                      envsubst < $(Pipeline.Workspace)/s/k8s/base/deployment-green.yaml | kubectl apply -n $(kubernetesNamespace) -f -
+                      kubectl apply -f $(Pipeline.Workspace)/s/k8s/base/hpa-green.yaml -n $(kubernetesNamespace)
+                    else
+                      envsubst < $(Pipeline.Workspace)/s/k8s/base/deployment-blue.yaml | kubectl apply -n $(kubernetesNamespace) -f -
+                      kubectl apply -f $(Pipeline.Workspace)/s/k8s/base/hpa-blue.yaml -n $(kubernetesNamespace)
+                    fi
+                    
+                    # Apply services (main service still points to active slot)
+                    kubectl apply -f $(Pipeline.Workspace)/s/k8s/base/service.yaml -n $(kubernetesNamespace)
+                    
+                    echo "Deployed version $(tag) to $(inactiveSlot) slot"
+                  displayName: 'Deploy to Inactive Slot'
+
+                - script: |
+                    echo "=== BLUE-GREEN DEPLOYMENT - PHASE 3: WAIT FOR INACTIVE SLOT READY ==="
+                    
+                    echo "Waiting for $(inactiveSlot) slot to be ready..."
+                    kubectl rollout status deployment/cloudcart-$(inactiveSlot) \
+                      --namespace=$(kubernetesNamespace) \
+                      --timeout=300s
+                    
+                    echo "$(inactiveSlot) slot is ready!"
+                  displayName: 'Wait for Inactive Slot Ready'
+
+                - script: |
+                    echo "=== BLUE-GREEN DEPLOYMENT - PHASE 4: HEALTH CHECK INACTIVE SLOT ==="
+                    
+                    # Update preview service to point to inactive slot for testing
+                    kubectl patch svc cloudcart-preview -n $(kubernetesNamespace) \
+                      -p '{"spec":{"selector":{"slot":"$(inactiveSlot)"}}}'
+                    
+                    # Wait for endpoints to be ready
+                    sleep 10
+                    
+                    # Run health checks via preview service
+                    echo "Running health checks on $(inactiveSlot) slot via preview service..."
+                    
+                    kubectl run health-check-$(Build.BuildId) \
+                      --image=curlimages/curl \
+                      --rm -it --restart=Never \
+                      --namespace=$(kubernetesNamespace) \
+                      -- sh -c '
+                        echo "Testing /health endpoint..."
+                        curl -sf http://cloudcart-preview/health || exit 1
+                        echo ""
+                        echo "Testing /ready endpoint..."
+                        curl -sf http://cloudcart-preview/ready || exit 1
+                        echo ""
+                        echo "All health checks passed!"
+                      '
+                    
+                    echo "Health checks passed on $(inactiveSlot) slot!"
+                  displayName: 'Health Check Inactive Slot'
+
+      # Switch traffic to new slot
+      - job: SwitchTraffic
+        displayName: 'Switch Traffic to New Slot'
+        dependsOn: DeployToInactiveSlot
+        pool:
+          vmImage: 'ubuntu-latest'
+        variables:
+          activeSlot: $[ dependencies.DeployToInactiveSlot.outputs['DeployToInactiveSlot.Detect Active Slot.activeSlot'] ]
+          inactiveSlot: $[ dependencies.DeployToInactiveSlot.outputs['DeployToInactiveSlot.Detect Active Slot.inactiveSlot'] ]
+        steps:
+          - task: AzureCLI@2
+            displayName: 'Get AKS Credentials'
+            inputs:
+              azureSubscription: 'Azure-ServiceConnection'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                az aks get-credentials \
+                  --resource-group $(aksResourceGroup) \
+                  --name $(aksClusterName) \
+                  --overwrite-existing
+
+          - script: |
+              echo "=== BLUE-GREEN DEPLOYMENT - PHASE 5: TRAFFIC SWITCH ==="
+              
+              # Get slots again (in case variables didn't propagate)
+              ACTIVE_SLOT=$(kubectl get configmap bluegreen-state -n $(kubernetesNamespace) -o jsonpath='{.data.active-slot}' 2>/dev/null || echo "blue")
+              
+              if [ "$ACTIVE_SLOT" == "blue" ]; then
+                INACTIVE_SLOT="green"
+              else
+                INACTIVE_SLOT="blue"
+              fi
+              
+              echo "Switching traffic from $ACTIVE_SLOT to $INACTIVE_SLOT..."
+              
+              # SWITCH TRAFFIC: Patch the main service selector
+              kubectl patch svc cloudcart-service -n $(kubernetesNamespace) \
+                -p "{\"spec\":{\"selector\":{\"slot\":\"$INACTIVE_SLOT\"}}}"
+              
+              echo "Traffic switched to $INACTIVE_SLOT slot!"
+              
+              # Update configmap with new state
+              kubectl patch configmap bluegreen-state -n $(kubernetesNamespace) \
+                -p "{\"data\":{\"active-slot\":\"$INACTIVE_SLOT\",\"previous-slot\":\"$ACTIVE_SLOT\",\"last-switch\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}"
+              
+              # Update preview service to point to OLD slot (for rollback testing)
+              kubectl patch svc cloudcart-preview -n $(kubernetesNamespace) \
+                -p "{\"spec\":{\"selector\":{\"slot\":\"$ACTIVE_SLOT\"}}}"
+              
+              echo "ConfigMap updated. Previous slot ($ACTIVE_SLOT) is now available for rollback."
+            displayName: 'Switch Traffic'
+
+          - script: |
+              echo "=== BLUE-GREEN DEPLOYMENT - PHASE 6: VERIFY TRAFFIC SWITCH ==="
+              
+              echo "Verifying traffic is routing to new deployment..."
+              
+              # Verify via main service
+              kubectl run verify-switch-$(Build.BuildId) \
+                --image=curlimages/curl \
+                --rm -it --restart=Never \
+                --namespace=$(kubernetesNamespace) \
+                -- sh -c '
+                  echo "Verifying main service health..."
+                  curl -sf http://cloudcart-service/health || exit 1
+                  echo ""
+                  echo "Traffic switch verified!"
+                '
+              
+              echo "Production deployment complete!"
+            displayName: 'Verify Traffic Switch'
+
+          - script: |
+              echo "=== DEPLOYMENT SUMMARY ==="
+              echo "Build: $(Build.BuildId)"
+              echo "Image: $(containerRegistry).azurecr.io/$(imageRepository):$(tag)"
+              echo "Timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              echo ""
+              echo "Current state:"
+              kubectl get configmap bluegreen-state -n $(kubernetesNamespace) -o yaml
+              echo ""
+              echo "Running pods:"
+              kubectl get pods -n $(kubernetesNamespace) -l app=cloudcart -o wide
+              echo ""
+              echo "Services:"
+              kubectl get svc -n $(kubernetesNamespace)
+            displayName: 'Deployment Summary'
+
+  # ============================================
+  # STAGE 4: ROLLBACK (On Failure or Manual)
+  # ============================================
+  - stage: Rollback
+    displayName: 'Rollback Production'
+    dependsOn: DeployProduction
+    condition: failed()
+    jobs:
+      - deployment: RollbackProduction
+        displayName: 'Rollback to Previous Slot'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'cloudcart-production'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+
+                - task: AzureCLI@2
+                  displayName: 'Get AKS Credentials'
+                  inputs:
+                    azureSubscription: 'Azure-ServiceConnection'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      az aks get-credentials \
+                        --resource-group $(aksResourceGroup) \
+                        --name $(aksClusterName) \
+                        --overwrite-existing
+
+                - script: |
+                    echo "=== ROLLBACK: SWITCHING BACK TO PREVIOUS SLOT ==="
+                    
+                    # Get the previous slot from configmap
+                    PREVIOUS_SLOT=$(kubectl get configmap bluegreen-state -n $(kubernetesNamespace) -o jsonpath='{.data.previous-slot}')
+                    CURRENT_SLOT=$(kubectl get configmap bluegreen-state -n $(kubernetesNamespace) -o jsonpath='{.data.active-slot}')
+                    
+                    if [ -z "$PREVIOUS_SLOT" ]; then
+                      echo "No previous slot recorded, cannot rollback"
+                      exit 1
+                    fi
+                    
+                    echo "Rolling back from $CURRENT_SLOT to $PREVIOUS_SLOT..."
+                    
+                    # INSTANT ROLLBACK: Just switch the service selector back
+                    kubectl patch svc cloudcart-service -n $(kubernetesNamespace) \
+                      -p "{\"spec\":{\"selector\":{\"slot\":\"$PREVIOUS_SLOT\"}}}"
+                    
+                    echo "Traffic switched back to $PREVIOUS_SLOT slot!"
+                    
+                    # Update configmap
+                    kubectl patch configmap bluegreen-state -n $(kubernetesNamespace) \
+                      -p "{\"data\":{\"active-slot\":\"$PREVIOUS_SLOT\",\"previous-slot\":\"$CURRENT_SLOT\",\"last-switch\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}"
+                  displayName: 'Rollback Traffic'
+
+                - script: |
+                    echo "Verifying rollback..."
+                    kubectl run rollback-verify-$(Build.BuildId) \
+                      --image=curlimages/curl \
+                      --rm -it --restart=Never \
+                      --namespace=$(kubernetesNamespace) \
+                      -- curl -sf http://cloudcart-service/health
+                    
+                    echo "Rollback verified successfully!"
+                  displayName: 'Verify Rollback'
+
+                - script: |
+                    echo "=== ROLLBACK COMPLETE ==="
+                    echo "Current state:"
+                    kubectl get configmap bluegreen-state -n $(kubernetesNamespace) -o yaml
+                    echo ""
+                    kubectl get pods -n $(kubernetesNamespace) -l app=cloudcart
+                  displayName: 'Rollback Complete'

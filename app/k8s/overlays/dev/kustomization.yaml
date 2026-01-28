@@ -1,0 +1,65 @@
+# Development environment overlay
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: cloudcart
+
+resources:
+  - ../../base
+
+# Environment-specific labels
+commonLabels:
+  environment: dev
+
+# Patches for dev environment
+patches:
+  # Reduce replicas for dev
+  - target:
+      kind: Deployment
+      name: cloudcart-blue
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1
+  - target:
+      kind: Deployment
+      name: cloudcart-green
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1
+  # Reduce HPA min replicas for dev
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: cloudcart-blue-hpa
+    patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 1
+      - op: replace
+        path: /spec/maxReplicas
+        value: 3
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: cloudcart-green-hpa
+    patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 1
+      - op: replace
+        path: /spec/maxReplicas
+        value: 3
+
+# Image configuration (override in CI/CD)
+images:
+  - name: ${ACR_LOGIN_SERVER}/cloudcart/app
+    newName: cloudcart-dev.azurecr.io/cloudcart/app
+    newTag: latest
+
+# ConfigMap customization
+configMapGenerator:
+  - name: cloudcart-env
+    behavior: create
+    literals:
+      - ENVIRONMENT=dev
+      - LOG_LEVEL=DEBUG

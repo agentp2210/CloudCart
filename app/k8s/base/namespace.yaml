@@ -1,0 +1,8 @@
+# Namespace for CloudCart application
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cloudcart
+  labels:
+    app: cloudcart
+    managed-by: azure-pipelines

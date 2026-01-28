@@ -1,0 +1,14 @@
+# ConfigMap to track blue-green deployment state
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bluegreen-state
+  labels:
+    app: cloudcart
+data:
+  # Current active slot receiving production traffic
+  active-slot: "blue"
+  # Last deployment timestamp
+  last-switch: ""
+  # Previous active slot (for rollback reference)
+  previous-slot: ""

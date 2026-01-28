@@ -1,0 +1,18 @@
+# Kustomize base configuration for blue-green deployment
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: cloudcart
+
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - deployment-blue.yaml
+  - deployment-green.yaml
+  - service.yaml
+  - hpa-blue.yaml
+  - hpa-green.yaml
+
+commonLabels:
+  app.kubernetes.io/name: cloudcart
+  app.kubernetes.io/managed-by: kustomize
